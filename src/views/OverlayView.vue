@@ -15,8 +15,24 @@ interface TranslatedBlock {
   original_text: string;
   translated_text: string;
   rect: BoundingBox;
+  line_height: number;
+  line_count: number;
   bg_color: string;
   text_color: string;
+}
+
+interface ComputedBlockLayout {
+  block: TranslatedBlock;
+  left: number;
+  top: number;
+  width: number;
+  minHeight: number;
+  maxSafeHeight: number;
+  fontSize: number;
+  lineHeight: number;
+  isMultiline: boolean;
+  tooltipBelow: boolean;
+  tooltipAlignRight: boolean;
 }
 
 interface ScreenTranslationResponse {
@@ -161,13 +177,196 @@ async function copyAllTranslatedText(event: MouseEvent) {
   };
 }
 
-function calculateFontSize(rect: BoundingBox, text: string): string {
-  if (!text || text.length === 0) return "14px";
-  const heightRatio = Math.max(11, Math.min(rect.height * 0.78, 26));
-  const estimatedCharWidth = rect.width / (text.length * 0.9 + 1);
-  const size = Math.max(11, Math.min(heightRatio, estimatedCharWidth * 1.5));
-  return `${Math.round(size)}px`;
+const UI_FONT_FAMILY = '"Microsoft JhengHei UI", "Segoe UI", "Noto Sans TC", sans-serif';
+let measureCtx: CanvasRenderingContext2D | null = null;
+
+function getMeasureContext(): CanvasRenderingContext2D | null {
+  if (!measureCtx && typeof document !== "undefined") {
+    const canvas = document.createElement("canvas");
+    measureCtx = canvas.getContext("2d");
+  }
+  return measureCtx;
 }
+
+function measureTextWidth(text: string, fontSize: number): number {
+  const ctx = getMeasureContext();
+  if (!ctx) {
+    return text.length * fontSize * 0.72;
+  }
+  ctx.font = `${fontSize}px ${UI_FONT_FAMILY}`;
+  return ctx.measureText(text).width;
+}
+
+function estimateWrappedLines(text: string, maxWidth: number, fontSize: number): number {
+  if (!text) return 1;
+  const ctx = getMeasureContext();
+  if (!ctx) {
+    const avgCharW = fontSize * 0.78;
+    const charsPerLine = Math.max(1, Math.floor(maxWidth / avgCharW));
+    return Math.max(1, Math.ceil(text.length / charsPerLine));
+  }
+  ctx.font = `${fontSize}px ${UI_FONT_FAMILY}`;
+
+  const paragraphs = text.split("\n");
+  let totalLines = 0;
+
+  for (const para of paragraphs) {
+    if (!para) {
+      totalLines += 1;
+      continue;
+    }
+
+    let lineWidth = 0;
+    let linesInPara = 1;
+
+    // Split into English word+space tokens or individual CJK/punctuation characters
+    const tokens = para.match(/[A-Za-z0-9._:/-]+|\s+|./gu) ?? [para];
+    for (const token of tokens) {
+      const tokenWidth = ctx.measureText(token).width;
+      if (lineWidth > 0 && lineWidth + tokenWidth > maxWidth) {
+        if (token.trim() === "") {
+          // Leading whitespace wraps silently
+          linesInPara += 1;
+          lineWidth = 0;
+        } else if (tokenWidth > maxWidth && token.length > 1) {
+          // Long ASCII token wraps via word-break: break-word
+          for (const ch of token) {
+            const cw = ctx.measureText(ch).width;
+            if (lineWidth > 0 && lineWidth + cw > maxWidth) {
+              linesInPara += 1;
+              lineWidth = cw;
+            } else {
+              lineWidth += cw;
+            }
+          }
+        } else {
+          linesInPara += 1;
+          lineWidth = tokenWidth;
+        }
+      } else {
+        lineWidth += tokenWidth;
+      }
+    }
+
+    totalLines += linesInPara;
+  }
+
+  return Math.max(1, totalLines);
+}
+
+const computedLayouts = computed<ComputedBlockLayout[]>(() => {
+  const items = blocks.value;
+  if (items.length === 0) return [];
+
+  const padX = 4;
+  const padY = 2;
+  const viewportW = typeof window !== "undefined" ? window.innerWidth : 1920;
+
+  const baseBoxes = items.map((block) => {
+    const left = Math.max(0, block.rect.x - padX);
+    const top = Math.max(0, block.rect.y - padY);
+    const baseW = Math.max(block.rect.width, 16) + padX * 2;
+    const baseH = Math.max(block.rect.height, 14) + padY * 2;
+    const rawLineH =
+      block.line_height > 0
+        ? block.line_height
+        : block.rect.height / Math.max(1, block.line_count || 1);
+    const baseFontSize = Math.max(11.5, Math.min(rawLineH * 1.0, 34));
+    return {
+      block,
+      left,
+      top,
+      baseW,
+      baseH,
+      width: baseW,
+      baseFontSize,
+    };
+  });
+
+  // 1. Single-line safe horizontal expansion when right clearance allows
+  for (let i = 0; i < baseBoxes.length; i++) {
+    const cur = baseBoxes[i];
+    if ((cur.block.line_count || 1) !== 1) continue;
+
+    let nearestRight = viewportW - 16;
+    for (let j = 0; j < baseBoxes.length; j++) {
+      if (i === j) continue;
+      const other = baseBoxes[j];
+      const verticalOverlap =
+        Math.min(cur.top + cur.baseH, other.top + other.baseH) >
+        Math.max(cur.top, other.top);
+      if (verticalOverlap && other.left > cur.left + cur.baseW * 0.5) {
+        if (other.left < nearestRight) {
+          nearestRight = other.left;
+        }
+      }
+    }
+
+    const neededWidth =
+      measureTextWidth(cur.block.translated_text, cur.baseFontSize) + padX * 2 + 2;
+    if (neededWidth > cur.baseW) {
+      const rightClearance = nearestRight - cur.left;
+      const maxExpanded = Math.min(Math.max(cur.baseW, rightClearance - 4), cur.baseW + 80);
+      cur.width = Math.min(neededWidth, maxExpanded);
+    }
+  }
+
+  // 2. Vertical collision check & precise Canvas measureText font fitting
+  return baseBoxes.map((cur, i) => {
+    let nextBelowTop: number | null = null;
+    const curRight = cur.left + cur.width;
+
+    for (let j = 0; j < baseBoxes.length; j++) {
+      if (i === j) continue;
+      const other = baseBoxes[j];
+      if (other.top < cur.top + 2) continue;
+      const otherRight = other.left + other.width;
+      const horizontalOverlap = Math.min(curRight, otherRight) > Math.max(cur.left, other.left);
+      if (horizontalOverlap) {
+        if (nextBelowTop === null || other.top < nextBelowTop) {
+          nextBelowTop = other.top;
+        }
+      }
+    }
+
+    const maxSafeHeight =
+      nextBelowTop !== null
+        ? Math.max(cur.baseH, nextBelowTop - cur.top - 2)
+        : cur.baseH + cur.baseFontSize * 1.5;
+
+    const contentWidth = Math.max(12, cur.width - padX * 2);
+    const minFontSize = Math.max(10.5, cur.baseFontSize * 0.72);
+    let fontSize = cur.baseFontSize;
+    let lines = estimateWrappedLines(cur.block.translated_text, contentWidth, fontSize);
+    let lineHeight = lines === 1 ? 1.18 : 1.28;
+
+    while (fontSize > minFontSize) {
+      const estimatedTotalH = lines * fontSize * lineHeight + padY * 2;
+      if (estimatedTotalH <= maxSafeHeight) {
+        break;
+      }
+      fontSize = Math.max(minFontSize, Math.round((fontSize - 0.5) * 2) / 2);
+      lines = estimateWrappedLines(cur.block.translated_text, contentWidth, fontSize);
+      lineHeight = lines === 1 ? 1.18 : 1.28;
+      if (fontSize === minFontSize) break;
+    }
+
+    const isMultiline = (cur.block.line_count || 1) > 1 || lines > 1;
+    return {
+      block: cur.block,
+      left: cur.left,
+      top: cur.top,
+      width: cur.width,
+      minHeight: cur.baseH,
+      maxSafeHeight,
+      fontSize,
+      lineHeight,
+      isMultiline,
+      tooltipBelow: cur.top < 110,
+      tooltipAlignRight: cur.left + 320 > viewportW,
+    };
+  });
+});
 
 function scrollToSidebarItem(id: number) {
   activeSidebarBlockId.value = id;
@@ -231,6 +430,10 @@ onMounted(async () => {
 
     unlistenStatusFn = await listen<boolean>("live-scroll-status", (event) => {
       isLiveScroll.value = event.payload;
+      if (event.payload) {
+        isSnipping.value = false;
+        isSnippingProcessing.value = false;
+      }
     });
 
     unlistenStartSnipFn = await listen("start-snipping", () => {
@@ -366,36 +569,42 @@ onUnmounted(() => {
     <!-- ================= MODE 1: 原地替換覆蓋 (In-Place Replacement) ================= -->
     <template v-if="displayMode === 'inplace' && !isSnipping">
       <div
-        v-for="block in blocks"
-        :key="block.id"
+        v-for="layout in computedLayouts"
+        :key="layout.block.id"
         class="pixel-block"
-        :class="{ 'scrolling-fade': isScrollingNow }"
-        :style="{
-          left: `${block.rect.x}px`,
-          top: `${block.rect.y}px`,
-          width: `${Math.max(block.rect.width, 24)}px`,
-          minHeight: `${Math.max(block.rect.height, 16)}px`,
-          backgroundColor: block.bg_color,
-          color: block.text_color,
-          fontSize: calculateFontSize(block.rect, block.translated_text),
+        :class="{
+          'scrolling-fade': isScrollingNow,
+          'is-multiline': layout.isMultiline,
         }"
-        @mouseenter="hoveredBlock = block"
+        :style="{
+          left: `${layout.left}px`,
+          top: `${layout.top}px`,
+          width: `${layout.width}px`,
+          minHeight: `${layout.minHeight}px`,
+          maxHeight: `${layout.maxSafeHeight}px`,
+          backgroundColor: layout.block.bg_color,
+          color: layout.block.text_color,
+          fontSize: `${layout.fontSize}px`,
+          lineHeight: String(layout.lineHeight),
+        }"
+        @mouseenter="hoveredBlock = layout.block"
         @mouseleave="hoveredBlock = null"
-        @click="copyText(block.translated_text, $event, block.id)"
-        :title="`原文: ${block.original_text}\n點擊複製譯文`"
+        @click="copyText(layout.block.translated_text, $event, layout.block.id)"
+        :title="`原文: ${layout.block.original_text}\n點擊複製譯文`"
       >
-        <span class="block-content">{{ block.translated_text }}</span>
+        <span class="block-content">{{ layout.block.translated_text }}</span>
 
         <!-- Original Text Tooltip on Hover -->
         <div
-          v-if="hoveredBlock?.id === block.id && !isLiveScroll"
+          v-if="hoveredBlock?.id === layout.block.id && !isLiveScroll"
           class="pixel-tooltip"
-          :style="{
-            bottom: `${block.rect.height + 6}px`,
+          :class="{
+            'tooltip-below': layout.tooltipBelow,
+            'tooltip-right': layout.tooltipAlignRight,
           }"
         >
           <div class="tooltip-label">原文對照 (完整段落)</div>
-          <div class="tooltip-text">{{ block.original_text }}</div>
+          <div class="tooltip-text">{{ layout.block.original_text }}</div>
           <div class="tooltip-hint">單擊複製譯文 · 按 Tab 切換側邊清單</div>
         </div>
       </div>
@@ -512,7 +721,7 @@ onUnmounted(() => {
   inset: 0;
   width: 100vw;
   height: 100vh;
-  background-color: rgba(15, 23, 42, 0.05);
+  background-color: transparent;
   user-select: none;
   cursor: default;
   overflow: hidden;
@@ -829,18 +1038,26 @@ onUnmounted(() => {
 /* ================= MODE 1: 原地文字塊 ================= */
 .pixel-block {
   position: absolute;
+  box-sizing: border-box;
   display: flex;
   align-items: center;
   justify-content: flex-start;
-  padding: 2px 6px;
+  padding: 2px 4px;
   border-radius: 3px;
-  box-shadow: 0 1px 4px rgba(0, 0, 0, 0.12);
   cursor: pointer;
-  line-height: 1.35;
+  font-family: "Microsoft JhengHei UI", "Segoe UI", "Noto Sans TC", sans-serif;
+  -webkit-font-smoothing: antialiased;
+  line-height: 1.18;
   white-space: pre-wrap;
   word-break: break-word;
-  transition: opacity 0.15s ease, transform 0.12s ease;
+  overflow: hidden;
+  transition: opacity 0.15s ease, transform 0.12s ease, box-shadow 0.12s ease;
   z-index: 100;
+}
+
+.pixel-block.is-multiline {
+  align-items: flex-start;
+  line-height: 1.28;
 }
 
 .pixel-block.scrolling-fade {
@@ -848,10 +1065,12 @@ onUnmounted(() => {
 }
 
 .pixel-block:hover {
-  transform: scale(1.02);
-  box-shadow: 0 4px 12px rgba(0, 0, 0, 0.25);
-  z-index: 200;
-  outline: 1.5px solid #38bdf8;
+  max-height: none !important;
+  overflow: visible !important;
+  transform: scale(1.015);
+  box-shadow: 0 4px 14px rgba(0, 0, 0, 0.28);
+  z-index: 300;
+  outline: 1.5px solid rgba(56, 189, 248, 0.85);
 }
 
 .block-content {
@@ -862,6 +1081,7 @@ onUnmounted(() => {
 .pixel-tooltip {
   position: absolute;
   left: 0;
+  bottom: calc(100% + 6px);
   background: rgba(15, 23, 42, 0.96);
   color: #f8fafc;
   padding: 8px 12px;
@@ -875,6 +1095,16 @@ onUnmounted(() => {
   border: 1px solid rgba(255, 255, 255, 0.12);
   z-index: 9999;
   backdrop-filter: blur(8px);
+}
+
+.pixel-tooltip.tooltip-below {
+  bottom: auto;
+  top: calc(100% + 6px);
+}
+
+.pixel-tooltip.tooltip-right {
+  left: auto;
+  right: 0;
 }
 
 .tooltip-label {

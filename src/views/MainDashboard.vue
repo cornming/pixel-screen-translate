@@ -1,10 +1,12 @@
 <script setup lang="ts">
-import { ref, onMounted } from "vue";
+import { ref, onMounted, onUnmounted } from "vue";
 import { invoke } from "@tauri-apps/api/core";
+import { listen } from "@tauri-apps/api/event";
 
 const targetLang = ref("zh-TW");
 const defaultMode = ref("inplace");
 const ocrLang = ref<string>("");
+const effectiveOcrLang = ref<string>("");
 const installedOcrLanguages = ref<string[]>([]);
 const isTranslating = ref(false);
 const isLiveScrollActive = ref(false);
@@ -38,12 +40,22 @@ function formatOcrLanguageLabel(tag: string): string {
   return map[tag] || tag;
 }
 
+async function loadEffectiveOcrLanguage() {
+  try {
+    const eff: string | null = await invoke("get_effective_ocr_language");
+    effectiveOcrLang.value = eff || "";
+  } catch (err) {
+    console.warn("Failed to get effective OCR language:", err);
+  }
+}
+
 async function loadOcrLanguages() {
   try {
     const list: string[] = await invoke("get_installed_ocr_languages");
     installedOcrLanguages.value = list;
     const current: string | null = await invoke("get_current_ocr_language");
     ocrLang.value = current || "";
+    await loadEffectiveOcrLanguage();
   } catch (err) {
     console.warn("Failed to get installed OCR languages:", err);
   }
@@ -52,6 +64,7 @@ async function loadOcrLanguages() {
 async function syncOcrLanguage() {
   try {
     await invoke("set_ocr_language", { lang: ocrLang.value ? ocrLang.value : null });
+    await loadEffectiveOcrLanguage();
   } catch (err) {
     console.warn("Failed to set OCR language:", err);
   }
@@ -60,6 +73,7 @@ async function syncOcrLanguage() {
 async function syncTargetLanguage() {
   try {
     await invoke("set_target_language", { lang: targetLang.value });
+    await loadEffectiveOcrLanguage();
   } catch (err) {
     console.warn("Failed to set target language:", err);
   }
@@ -125,6 +139,8 @@ async function showOverlayDirectly() {
   }
 }
 
+let unlistenLiveStatus: (() => void) | null = null;
+
 onMounted(async () => {
   syncTargetLanguage();
   loadOcrLanguages();
@@ -135,6 +151,19 @@ onMounted(async () => {
     }
     isLiveScrollActive.value = await invoke("is_live_scroll_active");
   } catch (_) {}
+
+  try {
+    unlistenLiveStatus = await listen<boolean>("live-scroll-status", (event) => {
+      isLiveScrollActive.value = event.payload;
+    });
+  } catch (_) {}
+});
+
+onUnmounted(() => {
+  if (unlistenLiveStatus) {
+    unlistenLiveStatus();
+    unlistenLiveStatus = null;
+  }
 });
 </script>
 
@@ -180,7 +209,9 @@ onMounted(async () => {
           <label class="section-label">OCR 來源語系 (離線辨識)</label>
           <div class="select-wrapper">
             <select v-model="ocrLang" class="lang-select" @change="syncOcrLanguage">
-              <option value="">自動（系統預設語系）</option>
+              <option value="">
+                {{ effectiveOcrLang ? `自動（智慧挑選：${formatOcrLanguageLabel(effectiveOcrLang)}）` : "自動（系統預設語系）" }}
+              </option>
               <option v-for="tag in installedOcrLanguages" :key="tag" :value="tag">
                 {{ formatOcrLanguageLabel(tag) }}
               </option>
