@@ -322,7 +322,7 @@ onUnmounted(() => {
 
     <!-- Footer -->
     <footer class="dashboard-footer">
-      <span>Pixel Screen Translate · v0.4.0</span>
+      <span>Pixel Screen Translate · v0.5.0</span>
       <span>滾動：Ctrl+Alt+W · 框選：Ctrl+Alt+S / Alt+Shift+S · 快照：Ctrl+Alt+T</span>
     </footer>
   </div>
